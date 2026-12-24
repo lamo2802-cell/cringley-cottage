@@ -75,17 +75,27 @@ function dealSaving(nights: string[], rates: { from: string; to: string; rate: n
   }
   return Math.round(saving * 100) / 100;
 }
+// How much of the stay's price a discount code covers. A code with a night
+// limit covers the first that many nights; the rest are at the normal price.
+function codeShare(nights: string[], rates: { from: string; to: string; rate: number }[], deal: { percent_off: number; stay_from: string; stay_to: string } | null, maxNights: number | null): number {
+  if (!maxNights || nights.length <= maxNights) return 1;
+  const cost = (ns: string[]) => ns.reduce((sum, n) => sum + rateFor(n, rates), 0) - dealSaving(ns, rates, deal);
+  const whole = cost(nights);
+  return whole > 0 ? cost(nights.slice(0, maxNights)) / whole : 1;
+}
+
 // Same order as create-booking: nightly rates, less the booking's deal (a
 // copy kept on the booking, so it still applies to any of its new nights
-// that fall in the deal's dates), less the 7-night discount, less the code,
-// plus the dog fee.
+// that fall in the deal's dates), less the 7-night discount, less the code
+// (on the nights it covers), plus the dog fee.
 function computePricing(
   checkin: string, checkout: string,
   rates: { from: string; to: string; rate: number }[],
   settings: { depositRate: number; fullPaymentWindowDays: number; weekDiscount: number; dogSurchargeEnabled: boolean; dogSurchargeAmount: number },
   discountPercent: number,
   hasDog: boolean,
-  deal: { percent_off: number; stay_from: string; stay_to: string } | null = null
+  deal: { percent_off: number; stay_from: string; stay_to: string } | null = null,
+  codeMaxNights: number | null = null
 ) {
   const start = new Date(checkin + "T00:00:00");
   const nightList = stayNights(checkin, checkout);
@@ -96,7 +106,7 @@ function computePricing(
   const afterDeal = Math.round((total - dealAmount) * 100) / 100;
   const weekDisc = nights >= 7 ? Math.round(afterDeal * settings.weekDiscount) : 0;
   const afterWeekDiscount = afterDeal - weekDisc;
-  const discountAmount = discountPercent > 0 ? Math.round(afterWeekDiscount * (discountPercent / 100) * 100) / 100 : 0;
+  const discountAmount = discountPercent > 0 ? Math.round(afterWeekDiscount * codeShare(nightList, rates, deal, codeMaxNights) * (discountPercent / 100) * 100) / 100 : 0;
   // The dog surcharge is a flat fee, added after nightly-rate discounts (it isn't itself discounted).
   const dogSurcharge = (hasDog && settings.dogSurchargeEnabled) ? Number(settings.dogSurchargeAmount) || 0 : 0;
   const finalTotal = Math.max(0, Math.round((afterWeekDiscount - discountAmount) * 100) / 100) + dogSurcharge;
@@ -191,7 +201,7 @@ Deno.serve(async (req: Request) => {
       if (datesChanged || dogChanged) {
         const rates = await loadRates(supabase);
         const settings = await loadSettings(supabase);
-        const pricing = computePricing(finalCheckin, finalCheckout, rates, settings, booking.discount_percent || 0, finalHasDog, booking.deal || null);
+        const pricing = computePricing(finalCheckin, finalCheckout, rates, settings, booking.discount_percent || 0, finalHasDog, booking.deal || null, booking.discount_max_nights ?? null);
 
         updates.checkin = finalCheckin;
         updates.checkout = finalCheckout;

@@ -2,9 +2,10 @@ import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "jsr:@supabase/supabase-js@2";
 
 // Public: checks whether a discount code is valid right now (active, not
-// expired, under its usage cap) and returns the % off — nothing else about
-// the code is exposed. The actual booking flow re-validates this exact same
-// way server-side before applying it; this endpoint only drives the UI preview.
+// expired, under its usage cap) and returns the % off and any night limit —
+// nothing else about the code is exposed. The actual booking flow re-validates
+// this exact same way server-side before applying it; this endpoint only drives
+// the UI preview.
 // Every kind of "no" gets the same message, and each visitor gets a limited
 // number of tries, so codes can't be found by guessing.
 
@@ -45,7 +46,7 @@ Deno.serve(async (req: Request) => {
     }
     const { data: row } = await supabase
       .from("discount_codes")
-      .select("percent_off, active, max_uses, times_used, expires_at")
+      .select("*")
       .eq("code", code.trim().toUpperCase())
       .maybeSingle();
 
@@ -56,7 +57,7 @@ Deno.serve(async (req: Request) => {
       return new Response(JSON.stringify({ ok: false, error: "That code isn't valid" }), { status: 404, headers: { ...CORS_HEADERS, "Content-Type": "application/json" } });
     }
 
-    return new Response(JSON.stringify({ ok: true, percent_off: row.percent_off }), { headers: { ...CORS_HEADERS, "Content-Type": "application/json" } });
+    return new Response(JSON.stringify({ ok: true, percent_off: row.percent_off, max_nights: row.max_nights ?? null }), { headers: { ...CORS_HEADERS, "Content-Type": "application/json" } });
   } catch (e) {
     return new Response(JSON.stringify({ ok: false, error: String(e) }), { status: 500, headers: { ...CORS_HEADERS, "Content-Type": "application/json" } });
   }
