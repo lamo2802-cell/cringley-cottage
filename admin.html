@@ -487,17 +487,18 @@
     </div>
 
     <h2 style="margin-top:2.5rem;">Discount Codes</h2>
-    <p class="sub">Create a code and a % off. Set it to 100% to comp a stay entirely — no Stripe payment will be taken for that booking.</p>
+    <p class="sub">Create a code and a % off. Set it to 100% to comp a stay entirely — no Stripe payment will be taken for that booking. Add a night limit and the code only covers that many nights, counted from check-in; any extra nights are charged at the normal rate.</p>
     <div id="discountMsg" style="display:none;"></div>
     <table id="discountTable" style="margin-bottom:1rem;">
-      <thead><tr><th>Code</th><th>% off</th><th>Used</th><th>Expires</th><th>Status</th><th></th></tr></thead>
-      <tbody id="discountBody"><tr><td colspan="6" style="color:var(--muted)">Loading…</td></tr></tbody>
+      <thead><tr><th>Code</th><th>% off</th><th>Nights</th><th>Used</th><th>Expires</th><th>Status</th><th></th></tr></thead>
+      <tbody id="discountBody"><tr><td colspan="7" style="color:var(--muted)">Loading…</td></tr></tbody>
     </table>
     <div id="addDiscountForm" style="margin-bottom:2.5rem;">
       <h3>Add a discount code</h3>
-      <div class="form-grid" style="grid-template-columns:1fr 0.7fr 0.8fr 1fr auto;">
+      <div class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(105px,1fr));">
         <div><label>Code</label><input type="text" id="newDiscCode" placeholder="e.g. WELCOME10" style="text-transform:uppercase;"></div>
         <div><label>% off</label><input type="number" id="newDiscPercent" min="1" max="100" value="10"></div>
+        <div><label>Max nights</label><input type="number" id="newDiscMaxNights" min="1" max="28" placeholder="Any"></div>
         <div><label>Max uses</label><input type="number" id="newDiscMaxUses" min="1" placeholder="Unlimited"></div>
         <div><label>Expires</label><input type="date" id="newDiscExpires"></div>
         <button id="addDiscBtn">Add</button>
@@ -1582,13 +1583,14 @@
       if (!res) return;
       const rows = await res.json();
       if (!Array.isArray(rows) || rows.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="6" style="color:var(--muted)">No discount codes yet.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="7" style="color:var(--muted)">No discount codes yet.</td></tr>';
         return;
       }
       tbody.innerHTML = rows.map(r => `
         <tr data-id="${r.id}">
           <td data-label="Code"><strong>${escapeHtml(r.code)}</strong></td>
           <td data-label="% off">${r.percent_off}%</td>
+          <td data-label="Nights">${r.max_nights ? 'Up to ' + r.max_nights : 'Any'}</td>
           <td data-label="Used">${r.times_used}${r.max_uses ? ' / ' + r.max_uses : ''}</td>
           <td data-label="Expires">${r.expires_at || '—'}</td>
           <td data-label="Status">${r.active ? 'Active' : 'Disabled'}</td>
@@ -1618,20 +1620,24 @@
     document.getElementById('addDiscBtn').addEventListener('click', async () => {
       const code = document.getElementById('newDiscCode').value.trim().toUpperCase();
       const percent_off = parseFloat(document.getElementById('newDiscPercent').value);
+      const maxNightsRaw = document.getElementById('newDiscMaxNights').value;
       const maxUsesRaw = document.getElementById('newDiscMaxUses').value;
       const expiresRaw = document.getElementById('newDiscExpires').value;
       if (!code) { showDiscountMsg('A code is required.', false); return; }
       if (isNaN(percent_off) || percent_off < 1 || percent_off > 100) { showDiscountMsg('% off must be between 1 and 100.', false); return; }
+      if (maxNightsRaw && !(Number.isInteger(Number(maxNightsRaw)) && Number(maxNightsRaw) >= 1 && Number(maxNightsRaw) <= 28)) { showDiscountMsg('Max nights must be a whole number from 1 to 28, or left blank.', false); return; }
       const body = {
         code, percent_off,
         max_uses: maxUsesRaw ? parseInt(maxUsesRaw, 10) : null,
         expires_at: expiresRaw || null,
       };
+      if (maxNightsRaw) body.max_nights = Number(maxNightsRaw);
       const res = await authFetch('/rest/v1/discount_codes', { method: 'POST', headers: { 'Prefer': 'return=representation' }, body: JSON.stringify(body) });
       if (res && res.ok) {
         showDiscountMsg('Discount code added.', true);
         document.getElementById('newDiscCode').value = '';
         document.getElementById('newDiscPercent').value = '10';
+        document.getElementById('newDiscMaxNights').value = '';
         document.getElementById('newDiscMaxUses').value = '';
         document.getElementById('newDiscExpires').value = '';
         loadDiscounts();
