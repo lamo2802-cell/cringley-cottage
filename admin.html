@@ -547,6 +547,33 @@
       <tbody id="emailProblemsBody"><tr><td colspan="4" style="color:var(--muted)">Loading…</td></tr></tbody>
     </table>
 
+    <h2 style="margin-top:2.5rem;" id="backups">Backups</h2>
+    <p class="sub">A copy of all your bookings, guests, payments and settings is saved every night. The files hold guests' personal details, so keep any you download somewhere private and delete them when you're done.</p>
+    <div id="backupMsg" style="display:none;"></div>
+    <div style="background:#fff;border-radius:4px;padding:1.2rem 1.4rem;box-shadow:0 1px 4px rgba(0,0,0,0.08);margin-bottom:2.5rem;">
+      <p id="backupStatus" style="font-size:0.9rem;margin-bottom:0.3rem;color:var(--muted);">Checking…</p>
+      <p id="backupDriveStatus" style="font-size:0.9rem;margin-bottom:1.1rem;color:var(--muted);"></p>
+      <div style="display:flex;gap:0.7rem;align-items:end;flex-wrap:wrap;">
+        <button id="backupFreshBtn" style="background:var(--sage);color:var(--cream);border:none;padding:0.6rem 1.1rem;border-radius:2px;cursor:pointer;font-size:0.8rem;">Download a copy now</button>
+        <div>
+          <label for="backupPick" style="display:block;font-size:0.68rem;text-transform:uppercase;letter-spacing:0.05em;color:var(--muted);margin-bottom:0.3rem;">Or an earlier backup</label>
+          <select id="backupPick" disabled style="border:1px solid rgba(0,0,0,0.15);border-radius:2px;padding:0.55rem 0.6rem;font-family:'DM Sans',sans-serif;font-size:0.85rem;max-width:100%;"><option value="">None yet</option></select>
+        </div>
+        <button id="backupGetBtn" disabled style="background:none;border:1px solid var(--sage);color:var(--sage);padding:0.6rem 1.1rem;border-radius:2px;cursor:pointer;font-size:0.8rem;">Download</button>
+      </div>
+      <details style="margin-top:1.3rem;font-size:0.85rem;">
+        <summary style="cursor:pointer;color:var(--sage);">Set up the Google Drive copy</summary>
+        <ol style="margin:0.8rem 0 1rem 1.2rem;line-height:1.8;">
+          <li>Press the button below to copy the script.</li>
+          <li>Open <a href="https://script.google.com/home/projects/create" target="_blank" rel="noopener" style="color:var(--sage);">a new Google script</a>, delete what's there and paste.</li>
+          <li>Save, choose <strong>setup</strong> in the toolbar and press <strong>Run</strong>.</li>
+          <li>Allow access. Google warns that it hasn't checked the app, because it's your own script: choose Advanced, then carry on.</li>
+        </ol>
+        <p style="color:var(--muted);margin-bottom:0.9rem;">The script contains a key to your backups, so don't share it.</p>
+        <button id="backupScriptBtn" style="background:none;border:1px solid var(--sage);color:var(--sage);padding:0.6rem 1.1rem;border-radius:2px;cursor:pointer;font-size:0.8rem;">Copy the Google Drive script</button>
+      </details>
+    </div>
+
     <h2 style="margin-top:2.5rem;">Mailing List</h2>
     <p class="sub">Guests who ticked "I'd like to receive occasional offers and updates" when booking directly.</p>
     <div id="mailingListMsg" style="display:none;"></div>
@@ -1867,6 +1894,167 @@
       showReportMsg(`Exported ${rows.length} payment${rows.length === 1 ? '' : 's'}.`, true);
     });
 
+    // ─── Backups ─────────────────────────────────────────────────────
+    function showBackupMsg(text, ok) {
+      const el = document.getElementById('backupMsg');
+      el.textContent = text;
+      el.className = 'msg-box ' + (ok ? 'ok' : 'error');
+      el.style.display = 'block';
+      setTimeout(() => { el.style.display = 'none'; }, 8000);
+    }
+
+    function fmtBackupTime(iso) {
+      return new Date(iso).toLocaleString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', timeZone: 'Europe/London' });
+    }
+
+    async function loadBackups() {
+      const status = document.getElementById('backupStatus');
+      const drive = document.getElementById('backupDriveStatus');
+      const lastOk = kind => authFetch(`/rest/v1/backup_runs?select=created_at&ok=is.true&kind=eq.${kind}&order=created_at.desc&limit=1`);
+      const [nightlyRes, driveRes, listRes] = await Promise.all([
+        lastOk('nightly'), lastOk('drive'),
+        authFetch('/functions/v1/backup', { method: 'POST', body: JSON.stringify({ action: 'list' }) }),
+      ]);
+      // Anything older than two days means a night was missed.
+      const describe = (el, row, label, none) => {
+        const late = row && Date.now() - new Date(row.created_at) > 2 * 86400000;
+        el.textContent = row ? `${label}: ${fmtBackupTime(row.created_at)}${late ? '. This is overdue, so something has stopped working.' : ''}` : none;
+        el.style.color = late ? '#b4503c' : 'var(--muted)';
+      };
+      if (nightlyRes && nightlyRes.ok) describe(status, (await nightlyRes.json())[0], 'Last nightly backup', 'No nightly backup yet.');
+      else { status.textContent = 'Could not check the backups.'; status.style.color = '#b4503c'; }
+      if (driveRes && driveRes.ok) describe(drive, (await driveRes.json())[0], 'Last copied to Google Drive', 'Not copied to Google Drive yet.');
+
+      if (!listRes || !listRes.ok) return;
+      const { files } = await listRes.json();
+      if (!files.length) return;
+      const pick = document.getElementById('backupPick');
+      pick.innerHTML = files.map(f => {
+        const [kind, file] = f.path.split('/');
+        const date = fmtISODate(file.slice(0, 10));
+        return `<option value="${escapeHtml(f.path)}">${kind === 'nightly' ? date : `${date} (monthly, no guest register)`}</option>`;
+      }).join('');
+      pick.disabled = false;
+      document.getElementById('backupGetBtn').disabled = false;
+    }
+
+    async function downloadBackup(btn, body, filename) {
+      btn.disabled = true;
+      try {
+        const res = await authFetch('/functions/v1/backup', { method: 'POST', body: JSON.stringify(body) });
+        if (!res || !res.ok) { showBackupMsg('Could not download the backup. Please try again.', false); return; }
+        const url = URL.createObjectURL(await res.blob());
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        showBackupMsg(`Downloaded ${filename}.`, true);
+      } catch {
+        showBackupMsg('Could not download the backup. Please try again.', false);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    document.getElementById('backupFreshBtn').addEventListener('click', e => {
+      const stamp = new Date().toISOString().slice(0, 16).replace('T', '-').replace(':', '');
+      downloadBackup(e.target, { action: 'fresh' }, `cringley-cottage-backup-${stamp}.json.gz`);
+    });
+    document.getElementById('backupGetBtn').addEventListener('click', e => {
+      const path = document.getElementById('backupPick').value;
+      if (path) downloadBackup(e.target, { action: 'get', path }, `cringley-cottage-backup-${path.replace('/', '-')}`);
+    });
+
+    // Same as supabase/restore/drive-copy.gs; change both together.
+    const DRIVE_SCRIPT = String.raw`// Cringley Cottage: keeps a private copy of the nightly backups in Google Drive.
+//
+// Set up once: paste this into a new project at script.google.com, choose
+// "setup" in the toolbar, press Run and allow access. It then runs every
+// morning by itself. Get this script from the Backups section of the admin
+// page, which fills in the key. Keep it private: the key opens the backups.
+
+const BACKUP_URL = 'https://yfeyswuxhgezkpcjhznp.supabase.co/functions/v1/backup';
+const COPY_KEY = '__COPY_KEY__';
+const FOLDER_NAME = 'Cringley Cottage backups';
+// Drive keeps deleted files in the bin for another 30 days, so nightly copies
+// are gone for good after about 6 weeks.
+const KEEP_NIGHTLY_DAYS = 14;
+const KEEP_MONTHLY_DAYS = 366;
+
+function setup() {
+  ScriptApp.getProjectTriggers()
+    .filter(t => t.getHandlerFunction() === 'copyBackups')
+    .forEach(t => ScriptApp.deleteTrigger(t));
+  ScriptApp.newTrigger('copyBackups').timeBased().everyDays(1).atHour(5).create();
+  copyBackups();
+}
+
+function copyBackups() {
+  const files = JSON.parse(callBackup({ action: 'list' }).getContentText()).files;
+  const newest = files.map(f => f.path).filter(p => p.startsWith('nightly/')).sort().pop();
+  // Google emails you when a script fails, so this doubles as an alarm.
+  if (!newest || dateOf(newest) < daysAgo(2)) throw new Error('No new Cringley Cottage backup for two days. Newest: ' + newest);
+
+  const folder = backupFolder();
+  const have = {};
+  for (const it = folder.getFiles(); it.hasNext();) { const f = it.next(); have[f.getName()] = f; }
+
+  files.forEach(f => {
+    const name = f.path.replace('/', '-');
+    if (have[name] || tooOld(name)) return;
+    folder.createFile(callBackup({ action: 'get', path: f.path }).getBlob().setName(name));
+  });
+  Object.keys(have).filter(tooOld).forEach(name => have[name].setTrashed(true));
+  callBackup({ action: 'copied' });
+  console.log('Done. The backups are in ' + folder.getUrl());
+}
+
+function callBackup(body) {
+  return UrlFetchApp.fetch(BACKUP_URL, {
+    method: 'post', contentType: 'application/json',
+    headers: { 'x-backup-copy-key': COPY_KEY }, payload: JSON.stringify(body),
+  });
+}
+
+function backupFolder() {
+  const props = PropertiesService.getScriptProperties();
+  const id = props.getProperty('folderId');
+  if (id) {
+    try {
+      const folder = DriveApp.getFolderById(id);
+      if (!folder.isTrashed()) return folder;
+    } catch (e) { /* deleted: make a new one */ }
+  }
+  const folder = DriveApp.createFolder(FOLDER_NAME);
+  props.setProperty('folderId', folder.getId());
+  return folder;
+}
+
+// Only ever true for names this script gives its own copies.
+function tooOld(name) {
+  const m = /^(nightly|monthly)-(\d{4}-\d\d-\d\d)\.json\.gz$/.exec(name);
+  return !!m && m[2] < daysAgo(m[1] === 'nightly' ? KEEP_NIGHTLY_DAYS : KEEP_MONTHLY_DAYS);
+}
+function dateOf(path) { return path.slice(8, 18); }
+function daysAgo(n) { return new Date(Date.now() - n * 86400000).toISOString().slice(0, 10); }
+`;
+    document.getElementById('backupScriptBtn').addEventListener('click', async e => {
+      const btn = e.target;
+      try {
+        const res = await authFetch('/functions/v1/backup', { method: 'POST', body: JSON.stringify({ action: 'drive-key' }) });
+        if (!res || !res.ok) throw new Error();
+        const { key } = await res.json();
+        await navigator.clipboard.writeText(DRIVE_SCRIPT.replace('__COPY_KEY__', key));
+        btn.textContent = 'Copied';
+        setTimeout(() => { btn.textContent = 'Copy the Google Drive script'; }, 2500);
+      } catch {
+        showBackupMsg('Could not copy the script. Please try again.', false);
+      }
+    });
+
     // ─── Offer email (editable template, sent one-to-one) ─────────────
     async function loadOfferTemplate() {
       const res = await authFetch('/rest/v1/site_settings?select=offer_email_subject,offer_email_text&id=eq.1');
@@ -2257,6 +2445,7 @@
     loadDiscounts();
     loadClosures();
     loadEmailProblems();
+    loadBackups();
     loadReviewsAdmin();
     loadFireChecks();
     loadRates();
