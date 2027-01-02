@@ -122,13 +122,24 @@ function dealSaving(nights: string[], rates: { from: string; to: string; rate: n
   return Math.round(saving * 100) / 100;
 }
 
-// How much of the stay's price a discount code covers. A code with a night
-// limit covers the first that many nights; the rest are at the normal price.
-function codeShare(nights: string[], rates: { from: string; to: string; rate: number }[], deal: { percent_off: number; stay_from: string; stay_to: string } | null, maxNights: number | null): number {
-  if (!maxNights || nights.length <= maxNights) return 1;
+// What limits a discount code: a number of nights, the dates it can be used
+// for (first and last night, inclusive), both or neither.
+type CodeLimits = { maxNights?: number | null; stayFrom?: string | null; stayTo?: string | null };
+
+// The nights of a stay that a discount code covers: those within its stay
+// dates, up to its night limit. Any others are at the normal price.
+function codeNights(nights: string[], limits: CodeLimits): string[] {
+  const inDates = nights.filter(n => (!limits.stayFrom || n >= limits.stayFrom) && (!limits.stayTo || n <= limits.stayTo));
+  return limits.maxNights ? inDates.slice(0, limits.maxNights) : inDates;
+}
+
+// How much of the stay's price a discount code covers.
+function codeShare(nights: string[], rates: { from: string; to: string; rate: number }[], deal: { percent_off: number; stay_from: string; stay_to: string } | null, limits: CodeLimits): number {
+  const covered = codeNights(nights, limits);
+  if (covered.length === nights.length) return 1;
   const cost = (ns: string[]) => ns.reduce((sum, n) => sum + rateFor(n, rates), 0) - dealSaving(ns, rates, deal);
   const whole = cost(nights);
-  return whole > 0 ? cost(nights.slice(0, maxNights)) / whole : 1;
+  return whole > 0 ? cost(covered) / whole : 1;
 }
 
 // Order: nightly rates, less any deal on the nights it covers, less the
@@ -141,7 +152,7 @@ function computePricing(
   discountPercent: number,
   hasDog: boolean,
   deal: { percent_off: number; stay_from: string; stay_to: string } | null = null,
-  codeMaxNights: number | null = null
+  codeLimits: CodeLimits = {}
 ) {
   const start = new Date(checkin + "T00:00:00");
   const nightList = stayNights(checkin, checkout);
@@ -152,7 +163,7 @@ function computePricing(
   const afterDeal = Math.round((total - dealAmount) * 100) / 100;
   const weekDisc = nights >= 7 ? Math.round(afterDeal * settings.weekDiscount) : 0;
   const afterWeekDiscount = afterDeal - weekDisc;
-  const discountAmount = discountPercent > 0 ? Math.round(afterWeekDiscount * codeShare(nightList, rates, deal, codeMaxNights) * (discountPercent / 100) * 100) / 100 : 0;
+  const discountAmount = discountPercent > 0 ? Math.round(afterWeekDiscount * codeShare(nightList, rates, deal, codeLimits) * (discountPercent / 100) * 100) / 100 : 0;
   // The dog surcharge is a flat fee, added after nightly-rate discounts (it isn't itself discounted).
   const dogSurcharge = (hasDog && settings.dogSurchargeEnabled) ? Number(settings.dogSurchargeAmount) || 0 : 0;
   const finalTotal = Math.max(0, Math.round((afterWeekDiscount - discountAmount) * 100) / 100) + dogSurcharge;
@@ -337,6 +348,10 @@ Deno.serve(async (req: Request) => {
         return new Response(JSON.stringify({ ok: false, error: "That discount code is no longer valid" }), { status: 400, headers: { ...CORS_HEADERS, "Content-Type": "application/json" } });
       }
     }
+    const codeLimits: CodeLimits = { maxNights: discountRow?.max_nights, stayFrom: discountRow?.stay_from, stayTo: discountRow?.stay_to };
+    if (discountRow && !codeNights(stayNights(finalCheckin, finalCheckout), codeLimits).length) {
+      return new Response(JSON.stringify({ ok: false, error: `That discount code is only for nights from ${fmtDate(discountRow.stay_from)} to ${fmtDate(discountRow.stay_to)}` }), { status: 400, headers: { ...CORS_HEADERS, "Content-Type": "application/json" } });
+    }
 
     const rates = await loadRates(supabase);
     // A live deal for these dates comes off automatically. Unless the owner
@@ -344,10 +359,10 @@ Deno.serve(async (req: Request) => {
     // whichever leaves the lower total (the deal if it's a tie, so the code
     // isn't used up for nothing).
     let deal = bestDeal(finalCheckin, finalCheckout, rates, await loadLiveDeals(supabase));
-    let pricing = computePricing(finalCheckin, finalCheckout, rates, settings, discountRow?.percent_off || 0, !!has_dog, deal, discountRow?.max_nights ?? null);
+    let pricing = computePricing(finalCheckin, finalCheckout, rates, settings, discountRow?.percent_off || 0, !!has_dog, deal, codeLimits);
     if (deal && discountRow && !settings.dealsStackWithCodes) {
       const dealOnly = computePricing(finalCheckin, finalCheckout, rates, settings, 0, !!has_dog, deal);
-      const codeOnly = computePricing(finalCheckin, finalCheckout, rates, settings, discountRow.percent_off, !!has_dog, null, discountRow.max_nights ?? null);
+      const codeOnly = computePricing(finalCheckin, finalCheckout, rates, settings, discountRow.percent_off, !!has_dog, null, codeLimits);
       if (codeOnly.totalAmount < dealOnly.totalAmount) { deal = null; pricing = codeOnly; }
       else { discountRow = null; pricing = dealOnly; }
     }
@@ -378,6 +393,7 @@ Deno.serve(async (req: Request) => {
       discount_percent: discountRow ? discountRow.percent_off : null,
       // Kept on the booking so a later change of dates is priced the same way.
       ...(discountRow && "max_nights" in discountRow ? { discount_max_nights: discountRow.max_nights } : {}),
+      ...(discountRow && "stay_from" in discountRow ? { discount_stay_from: discountRow.stay_from, discount_stay_to: discountRow.stay_to } : {}),
       discount_amount: pricing.discountAmount,
       deal: deal ? { id: deal.id, title: deal.title, percent_off: Number(deal.percent_off), stay_from: deal.stay_from, stay_to: deal.stay_to } : null,
       deal_amount: pricing.dealAmount,
@@ -440,7 +456,7 @@ Deno.serve(async (req: Request) => {
           infoRow("Guests", guestBreakdown(adultsCount, childrenCount)) +
           infoRow("Dog", has_dog ? "Yes" : "No") +
           (pricing.dogSurcharge > 0 ? infoRow("Pet surcharge", money(pricing.dogSurcharge)) : "") +
-          infoRow("Discount code", `${escapeHtml(baseUpdates.discount_code)} (${discountRow?.percent_off}% off${discountRow?.max_nights ? `, up to ${discountRow.max_nights} night${discountRow.max_nights === 1 ? "" : "s"}` : ""})`, true) +
+          infoRow("Discount code", `${escapeHtml(baseUpdates.discount_code)} (${discountRow?.percent_off}% off${discountRow?.max_nights ? `, up to ${discountRow.max_nights} night${discountRow.max_nights === 1 ? "" : "s"}` : ""}${discountRow?.stay_from ? `, nights from ${fmtDate(discountRow.stay_from)} to ${fmtDate(discountRow.stay_to)}` : ""})`, true) +
           infoRow("Amount paid", "£0 — fully discounted", true)
         )
       ));
